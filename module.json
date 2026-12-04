@@ -1,0 +1,19 @@
+
+{
+  "id": "vision-switch",
+  "title": "Vision Switch",
+  "description": "Automatically switches player vision to the active player-owned combatant and restores personal vision on NPC turns.",
+  "version": "0.1.0",
+  "compatibility": {
+    "minimum": "14",
+    "verified": "14"
+  },
+  "authors": [
+    {
+      "name": "Kraken"
+    }
+  ],
+  "esmodules": [
+    "scripts/main.js"
+  ]
+}
