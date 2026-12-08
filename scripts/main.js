@@ -1,28 +1,25 @@
-
 const MODULE_ID = "vision-switch";
+const VISION_SOURCE = "_isVisionSource";
 
 Hooks.once("ready", () => {
-  if (game.modules.get(MODULE_ID)?.active === false) return;
+  // The GM keeps normal Foundry vision. Changes are local to each player.
+  if (game.user.isGM || !game.modules.get(MODULE_ID)?.active) return;
 
-  console.log("Vision Switch | Module loaded");
+  const original = new Map();
+  let activeTarget = null;
+  let queued = false;
+  let tearingDown = false;
+  let warned = false;
 
-  let activeTargetId = null;
-  let combatHooks = [];
-  const savedDescriptors = new Map();
-
-  function rememberToken(token) {
-    if (!token || savedDescriptors.has(token)) return;
-
-    savedDescriptors.set(
-      token,
-      Object.getOwnPropertyDescriptor(token, "_isVisionSource") ?? null
-    );
-  }
-
-  function forceVision(token, enabled) {
-    rememberToken(token);
-
-    Object.defineProperty(token, "_isVisionSource", {
+  function setSource(token, enabled) {
+    if (!original.has(token)) {
+      if (typeof token[VISION_SOURCE] !== "function" ||
+          typeof token.initializeVisionSource !== "function") {
+        throw new Error("Unsupported Token vision API");
+      }
+      original.set(token, Object.getOwnPropertyDescriptor(token, VISION_SOURCE));
+    }
+    Object.defineProperty(token, VISION_SOURCE, {
       configurable: true,
       writable: true,
       value: () => enabled
@@ -30,143 +27,123 @@ Hooks.once("ready", () => {
   }
 
   function restoreToken(token) {
-    if (!savedDescriptors.has(token)) return;
-
-    const descriptor = savedDescriptors.get(token);
-
-    if (descriptor) {
-      Object.defineProperty(token, "_isVisionSource", descriptor);
-    } else {
-      delete token._isVisionSource;
-    }
-
-    savedDescriptors.delete(token);
-  }
-
-  function getOwnToken() {
-    const character = game.user.character;
-
-    if (character) {
-      const token = canvas.tokens.placeables.find(
-        t => t.actor?.id === character.id
-      );
-
-      if (token) return token;
-    }
-
-    const controlled = canvas.tokens.controlled.find(
-      t => t.actor?.isOwner
-    );
-
-    if (controlled) return controlled;
-
-    return canvas.tokens.placeables.find(
-      t => t.actor?.isOwner
-    ) ?? null;
-  }
-
-  function getActiveCombatant(combat) {
-    if (!combat) return null;
-
-    return combat.combatant ??
-      combat.turns?.[combat.turn] ??
-      null;
-  }
-
-  function getVisionTarget(combat) {
-    const combatant = getActiveCombatant(combat);
-
-    if (!combatant) return null;
-
-    const activeToken =
-      combatant.token?.object ??
-      canvas.tokens.get(combatant.tokenId);
-
-    if (!activeToken) return null;
-
-    if (activeToken.actor?.hasPlayerOwner) {
-      return activeToken;
-    }
-
-    return getOwnToken();
+    if (!original.has(token)) return;
+    const descriptor = original.get(token);
+    if (descriptor) Object.defineProperty(token, VISION_SOURCE, descriptor);
+    else delete token[VISION_SOURCE];
+    original.delete(token);
   }
 
   function refreshVision() {
-    canvas.perception.update({
-      refreshVision: true,
-      refreshLighting: true
+    canvas.perception.update({ refreshVision: true, refreshLighting: true });
+  }
+
+  function restoreVision({ refresh = true } = {}) {
+    const changed = original.size > 0;
+    for (const token of original.keys()) restoreToken(token);
+    activeTarget = null;
+    if (changed && refresh && canvas.ready) {
+      canvas.visibility.initializeSources();
+      refreshVision();
+    }
+  }
+
+  function canUse(token) {
+    return token?.document?.sight?.enabled && !token.document.hidden;
+  }
+
+  function personalToken(tokens) {
+    const isOwnedAndUsable = token => token.actor?.isOwner && canUse(token);
+    const character = game.user.character;
+    const controlled = canvas.tokens.controlled.filter(isOwnedAndUsable);
+    if (character) {
+      const isCharacter = token => token.actor?.id === character.id;
+      const chosen = controlled.find(isCharacter);
+      if (chosen) return chosen;
+      const matching = tokens.filter(token => isOwnedAndUsable(token) && isCharacter(token));
+      if (matching.length === 1) return matching[0];
+    }
+    if (controlled.length === 1) return controlled[0];
+    const owned = tokens.filter(isOwnedAndUsable);
+    return owned.length === 1 ? owned[0] : null;
+  }
+
+  function visionTarget(tokens) {
+    const combat = game.combat;
+    if (!combat?.started) return null;
+
+    const combatant = combat.combatant;
+    const token = combatant?.token?.object;
+    if (!tokens.includes(token)) return null;
+    if (token.actor?.hasPlayerOwner && canUse(token)) return token;
+    return personalToken(tokens);
+  }
+
+  function syncVision() {
+    if (tearingDown || !canvas?.ready || !canvas.tokens) return;
+    try {
+      const tokens = canvas.tokens.placeables;
+      const target = visionTarget(tokens);
+      if (!target) {
+        restoreVision();
+        return;
+      }
+
+      const currentTokens = new Set(tokens);
+      for (const token of original.keys()) {
+        if (!currentTokens.has(token)) restoreToken(token);
+      }
+
+      let changed = false;
+      for (const token of tokens) {
+        if (token === target) continue;
+        if (original.has(token) && token !== activeTarget) continue;
+        setSource(token, false);
+        token.initializeVisionSource({ deleted: true });
+        changed = true;
+      }
+
+      if (target !== activeTarget) {
+        setSource(target, true);
+        target.initializeVisionSource();
+        activeTarget = target;
+        changed = true;
+      }
+      if (changed) refreshVision();
+    } catch (error) {
+      try {
+        restoreVision();
+      } finally {
+        if (!warned) console.warn("Vision Switch | Could not switch vision", error);
+        warned = true;
+      }
+    }
+  }
+
+  function scheduleSync() {
+    if (queued) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      syncVision();
     });
   }
 
-  function applySwitch(combat) {
-    if (!combat || !canvas?.tokens) return;
+  for (const event of [
+    "createCombat", "updateCombat", "deleteCombat", "combatTurnChange",
+    "createCombatant", "updateCombatant", "deleteCombatant",
+    "createToken", "updateToken", "deleteToken", "controlToken", "updateUser"
+  ]) Hooks.on(event, scheduleSync);
 
-    const target = getVisionTarget(combat);
-
-    if (!target) {
-      console.warn(
-        "Vision Switch | Could not find a vision target or your own token."
-      );
-      return;
-    }
-
-    if (activeTargetId === target.id) return;
-
-    for (const token of canvas.tokens.placeables) {
-      rememberToken(token);
-
-      if (token.id === target.id) continue;
-
-      forceVision(token, false);
-      token.initializeVisionSource({ deleted: true });
-    }
-
-    forceVision(target, true);
-    target.initializeVisionSource();
-
-    activeTargetId = target.id;
-
-    refreshVision();
-
-    console.log(
-      `Vision Switch | Vision now follows: ${target.name}`
-    );
-  }
-
-  function restoreVision() {
-    for (const token of canvas.tokens.placeables) {
-      restoreToken(token);
-    }
-
-    activeTargetId = null;
-
-    canvas.visibility.initializeSources();
-    refreshVision();
-
-    console.log("Vision Switch | Original vision restored");
-  }
-
-  function stop() {
-    for (const hookId of combatHooks) {
-      Hooks.off("updateCombat", hookId);
-      Hooks.off("deleteCombat", hookId);
-    }
-
-    combatHooks = [];
-    restoreVision();
-  }
-
-  const updateHook = Hooks.on("updateCombat", combat => {
-    applySwitch(combat);
+  Hooks.on("canvasTearDown", () => {
+    tearingDown = true;
+    restoreVision({ refresh: false });
   });
 
-  const deleteHook = Hooks.on("deleteCombat", () => {
-    stop();
+  Hooks.on("canvasReady", () => {
+    tearingDown = false;
+    scheduleSync();
   });
 
-  combatHooks.push(updateHook, deleteHook);
-
-  if (game.combat?.started) {
-    applySwitch(game.combat);
-  }
+  scheduleSync();
 });

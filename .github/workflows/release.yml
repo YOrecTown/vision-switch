@@ -1,0 +1,43 @@
+name: Release Vision Switch
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node --test
+      - name: Validate manifest and build module archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const fs = require("node:fs");
+          const m = require("./module.json");
+          const repo = "https://github.com/" + process.env.GITHUB_REPOSITORY + "/releases";
+          const tag = process.env.GITHUB_REF_NAME;
+          if (m.id !== "vision-switch" || "v" + m.version !== tag ||
+              m.manifest !== repo + "/latest/download/module.json" ||
+              m.download !== repo + "/download/" + tag + "/vision-switch.zip") {
+            throw new Error("Tag, manifest and download URL must match");
+          }
+          for (const path of m.esmodules) {
+            if (!fs.statSync(path).isFile()) throw new Error("Missing module entry: " + path);
+          }
+          JS
+          mkdir -p dist
+          zip -q -r dist/vision-switch.zip module.json scripts
+          unzip -tq dist/vision-switch.zip
+          unzip -p dist/vision-switch.zip module.json | cmp - module.json
+      - name: Publish release with manifest and package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" module.json dist/vision-switch.zip \
+            --verify-tag --title "Vision Switch ${GITHUB_REF_NAME#v}" --generate-notes
